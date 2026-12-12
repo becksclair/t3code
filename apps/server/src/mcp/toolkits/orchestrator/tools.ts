@@ -1,4 +1,6 @@
 import {
+  OrchestratorMcpWorkerLaunchInput,
+  OrchestratorMcpWorkerLaunchResult,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestrationV2StopWorkflowInput,
@@ -90,6 +92,19 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
+
+const WorkerLaunchTool = Tool.make("t3_worker_launch", {
+  description:
+    "Create an idle supervised worker in a project root using an advertised worker policy. Check the returned policy before sending with t3_thread_send. Reuse clientRequestId on retry.",
+  parameters: OrchestratorMcpWorkerLaunchInput,
+  success: OrchestratorMcpWorkerLaunchResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
@@ -399,6 +414,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
+  WorkerLaunchTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,

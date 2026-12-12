@@ -1,4 +1,11 @@
 import * as DocumentText from "../provider/DocumentText.ts";
+import { McpSchema, McpServer } from "effect/ai";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -25,6 +32,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   OrchestrationV2ThreadProjectionJson,
+  OrchestratorMcpWorkerLaunchResult,
+  OrchestratorMcpCapabilitiesResult,
   ScheduledTaskId,
   type ServerProvider,
   ThreadId,
@@ -82,6 +91,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
+const decodeCapabilities = Schema.decodeUnknownEffect(OrchestratorMcpCapabilitiesResult);
+const decodeReceipt = Schema.decodeUnknownEffect(OrchestratorMcpWorkerLaunchResult);
 const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjectionJson);
 const dispatchIntakeCommand = (
   command: Parameters<typeof ThreadMessageIntake.dispatchCommand>[0],
@@ -135,6 +146,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly workspaceRoot?: string;
   readonly databaseLayer?: NonNullable<
     Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
   >["databaseLayer"];
@@ -163,6 +175,10 @@ interface HarnessOptions {
 }
 
 function makeHarness(options: HarnessOptions = {}) {
+  const launchProject = {
+    ...project,
+    workspaceRoot: options.workspaceRoot ?? project.workspaceRoot,
+  };
   const layerDatabase = options.databaseLayer ?? SqlitePersistence.layerMemory;
   const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [adapter]);
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
@@ -223,7 +239,7 @@ function makeHarness(options: HarnessOptions = {}) {
       getById: (id) =>
         Effect.succeed(
           id === projectId
-            ? Option.some(project)
+            ? Option.some(launchProject)
             : id === otherProjectId
               ? Option.some(otherProject)
               : Option.none(),
@@ -311,7 +327,7 @@ function makeHarness(options: HarnessOptions = {}) {
           ? Option.some({
               projectId,
               title: project.title,
-              workspaceRoot: project.workspaceRoot,
+              workspaceRoot: launchProject.workspaceRoot,
               defaultModelSelection: project.defaultModelSelection,
               defaultThreadEnvMode: null,
               hasCustomTitle: false,
@@ -359,6 +375,210 @@ function makeHarness(options: HarnessOptions = {}) {
     closeTerminal,
   };
 }
+
+it.effect(
+  "launches restricted workers through MCP without sending and pins subsequent turns",
+  () => {
+    const coding = { version: 1, kind: "coding", tools: ["Read", "Edit", "Write"] } as const;
+    const lookup = { version: 1, kind: "lookup", tools: ["Read"] } as const;
+    const layer = Layer.unwrap(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const harness = makeHarness({
+          workspaceRoot,
+          adapters: [adapter, { ...claudeAdapter, workerPolicies: [coding, lookup] }],
+          providers: [adapter, claudeAdapter].map(({ instanceId, driver }) => ({
+            instanceId,
+            driver,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: "fixture",
+            auth: { status: "authenticated" },
+            checkedAt: project.createdAt,
+            models: [
+              {
+                slug: claudeModelSelection.model,
+                name: "fixture",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          })),
+        });
+        return McpHttpServer.layerOrchestratorToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provide(HandoffTestkit.layerUnused),
+          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+          Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+          Layer.provide(Layer.mock(ScheduledTasks.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+          Layer.provideMerge(harness.layer),
+        );
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const clientInfo = { name: "fixture", version: "1" };
+      const protocolVersion = "2025-06-18";
+      const mcpClient = McpSchema.McpServerClient.of({
+        clientId: 1,
+        protocolVersion,
+        clientCapabilities: {},
+        clientInfo,
+        initializePayload: { protocolVersion, capabilities: {}, clientInfo },
+        getClient: Effect.die("unused"),
+      });
+      const call = (name: string, args: Record<string, unknown>, sessionId = "owner") =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            environmentId: EnvironmentId.make("fixture"),
+            requestNamespace: "client:" + sessionId,
+            thread: undefined,
+            client: { sessionId, label: "fixture", access: "approval-required", linked: false },
+            capabilities: new Set(["orchestration"] as const),
+            issuedAt: 0,
+          }),
+          Effect.provideService(McpSchema.McpServerClient, mcpClient),
+        );
+      const caps = yield* decodeCapabilities(
+        (yield* call("orchestrator_capabilities", {})).structuredContent,
+      );
+      assert.deepEqual(
+        caps.providers.find((p) => p.providerInstanceId === claudeAdapter.instanceId)
+          ?.workerPolicies,
+        [coding, lookup],
+      );
+      assert.isUndefined(
+        caps.providers.find((p) => p.providerInstanceId === adapter.instanceId)?.workerPolicies,
+      );
+      const input = {
+        clientRequestId: "work",
+        projectId,
+        title: "Test",
+        modelSelection: claudeModelSelection,
+        workerPolicy: coding,
+      };
+      const launch = (extra = {}) => call("t3_worker_launch", { ...input, ...extra });
+      for (const extra of [
+        { modelSelection },
+        { modelSelection: { ...claudeModelSelection, model: "unknown" } },
+        { workerPolicy: { ...lookup, tools: ["connector"] } },
+        { prompt: "early" },
+        { modelSelection: { ...claudeModelSelection, options: [] } },
+      ]) {
+        const bad = yield* launch(extra).pipe(Effect.result);
+        assert.isTrue(
+          bad._tag === "Failure" || bad.success.isError,
+          JSON.stringify({ extra, bad }),
+        );
+      }
+      const receipt = yield* decodeReceipt((yield* launch()).structuredContent);
+      assert.deepEqual(receipt, {
+        threadId: receipt.threadId,
+        projectId,
+        modelSelection: claudeModelSelection,
+        workerPolicy: coding,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        resumed: false,
+      });
+      assert.deepEqual(yield* decodeReceipt((yield* launch()).structuredContent), {
+        ...receipt,
+        resumed: true,
+      });
+      assert.isTrue((yield* launch({ workerPolicy: lookup })).isError);
+      const readOnly = yield* decodeReceipt(
+        (yield* launch({ clientRequestId: "read", workerPolicy: lookup })).structuredContent,
+      );
+      assert.deepEqual(readOnly.workerPolicy, lookup);
+      assert.notEqual(readOnly.threadId, receipt.threadId);
+      const threadId = receipt.threadId;
+      const projection = yield* threads.getThreadProjection(threadId);
+      assert.isEmpty(projection.runs);
+      assert.deepEqual(projection.thread.worker?.policy, coding);
+      assert.match(caps.workerNamespace!, /^[a-f0-9]{64}$/);
+      assert.equal(projection.thread.worker?.namespace, caps.workerNamespace);
+      assert.isFalse((yield* call("t3_thread_read", { threadId })).isError);
+      const changed = yield* decodeCapabilities(
+        (yield* call("orchestrator_capabilities", {}, "new-session")).structuredContent,
+      );
+      assert.notEqual(changed.workerNamespace, caps.workerNamespace);
+      const send = { threadId, clientRequestId: "first", message: "Synthetic task" };
+      for (const [name, args] of [
+        ["t3_thread_read", { threadId }],
+        ["t3_thread_send", send],
+        ["t3_thread_interrupt", { threadId, stop: true }],
+      ] as const) {
+        assert.isTrue((yield* call(name, args, "new-session")).isError);
+      }
+      assert.isEmpty((yield* threads.getThreadProjection(threadId)).runs);
+      assert.isNotTrue((yield* call("t3_thread_send", send)).isError);
+      assert.isNotTrue((yield* call("t3_thread_send", send)).isError);
+      assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
+      yield* threads
+        .dispatch({
+          type: "thread.runtime-mode.set",
+          threadId,
+          commandId: CommandId.make("raise"),
+          runtimeMode: "full-access",
+        })
+        .pipe(Effect.flip);
+      for (const [id, text, selection] of [
+        ["options", "next", { ...claudeModelSelection, options: [] }],
+        ["compact", "/compact", claudeModelSelection],
+        ["redirect", "next", modelSelection],
+      ] as const) {
+        const result = yield* threads
+          .dispatch({
+            type: "message.dispatch",
+            threadId,
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            dispatchMode: { type: "queue_after_active" },
+            modelSelection: selection,
+            text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.result);
+        assert.isTrue(result._tag === "Failure", id);
+      }
+      assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive"),
+        threadId: readOnly.threadId,
+      });
+      assert.isTrue((yield* launch({ clientRequestId: "read", workerPolicy: lookup })).isError);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("refuses a worker project with an alias root", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const tmp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const alias = tmp + "/link";
+    yield* fs.symlink(tmp, alias);
+    const result = yield* ThreadLaunch.ThreadLaunchService.use((service) =>
+      service.launch({
+        ...launchInput({ thread: "alias", command: "alias" }),
+        runtimeMode: "approval-required",
+        worker: { namespace: "fixture", policy: { version: 1, kind: "lookup", tools: ["Read"] } },
+      }),
+    ).pipe(Effect.provide(makeHarness({ workspaceRoot: alias }).layer), Effect.result);
+    assert.isTrue(result._tag === "Failure");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 function launchInput(input: {
   readonly command: string;

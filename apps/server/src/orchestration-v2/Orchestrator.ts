@@ -4481,6 +4481,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       branch: command.branch,
       worktreePath: command.worktreePath,
       ...(command.toolOverrides === undefined ? {} : { toolOverrides: command.toolOverrides }),
+      ...(command.worker === undefined ? {} : { worker: command.worker }),
       ...(group === undefined ? {} : { group }),
       activeProviderThreadId: null,
       pullRequests: [],
@@ -4869,6 +4870,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Thread ${command.threadId} is deleted.`,
       });
+    }
+    if (
+      thread.worker &&
+      (command.type === "thread.workspace.move" ||
+        command.type === "thread.model-selection.set" ||
+        command.type === "provider.switch" ||
+        command.type === "thread.runtime-mode.set" ||
+        command.type === "thread.interaction-mode.set" ||
+        command.type === "thread.tool-overrides.set" ||
+        (command.type === "thread.metadata.update" && command.worktreePath !== undefined))
+    ) {
+      return yield* workerRefusal(command);
     }
     if (
       command.type === "thread.pull-request.watch" &&
@@ -6676,6 +6689,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const invalidWorkerMessage = (
+    thread: OrchestrationV2AppThread,
+    selection: ModelSelection,
+    message: { readonly text: string; readonly attachments?: ReadonlyArray<unknown> },
+  ) =>
+    selection.options !== undefined ||
+    !modelSelectionsEqual(selection, thread.modelSelection) ||
+    isCompactionCommandMessage({ role: "user", ...message });
+  const workerRefusal = (command: OrchestrationV2ServerCommand) =>
+    new OrchestratorCommandRejectedError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: "This operation is outside the worker policy.",
+    });
+
   const refuseAboveDispatchModeLimit = Effect.fn("orchestrationV2.dispatch.refuseAboveModeLimit")(
     function* (
       command: OrchestrationV2ServerCommand,
@@ -6756,6 +6784,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+    if (sourceProjection.thread.worker) return yield* workerRefusal(command);
     // Read under the source's lock; validate the modes copied here, not an earlier read.
     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
     if (sourceProjection.thread.deletedAt !== null) {
@@ -8393,6 +8422,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    if (projection.thread.worker) {
+      const adapter = yield* providerAdapters
+        .get(projection.thread.providerInstanceId)
+        .pipe(mapDispatchError(command));
+      if (
+        invalidWorkerMessage(projection.thread, modelSelection, command) ||
+        !adapter.workerPolicies?.some(
+          (policy) => policy.kind === projection.thread.worker?.policy.kind,
+        )
+      ) {
+        return yield* workerRefusal(command);
+      }
+    }
     // Native goal commands must not steer an existing turn.
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
@@ -10918,6 +10960,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
+      if (parentProjection.thread.worker) return yield* workerRefusal(command);
       if (
         parentRun === undefined ||
         !(isActiveRun(parentRun) || (yield* backgroundSubagentOutlivesRun(parentRun)))
@@ -11466,6 +11509,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         });
       if (thread.deletedAt !== null) return yield* reject(`Thread ${thread.id} is deleted.`);
+      if (thread.worker) return yield* workerRefusal(command);
       const current = thread.handoff?.state ?? null;
       if (current !== command.expected) {
         return yield* reject(
@@ -11605,6 +11649,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parentRun = parentProjection.runs.find(
       (candidate) => candidate.id === command.parentRunId,
     );
+    if (parentProjection.thread.worker) return yield* workerRefusal(command);
     // A follow-up to a finished task there binds as one to a child here does.
     const followsUp = parentProjection.subagents.some(
       (task) =>
@@ -13921,6 +13966,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    if (
+      projection.thread.worker &&
+      invalidWorkerMessage(projection.thread, modelSelection, {
+        text: command.text,
+        attachments: command.attachments ?? queuedMessage.attachments,
+      })
+    ) {
+      return yield* workerRefusal(command);
+    }
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },

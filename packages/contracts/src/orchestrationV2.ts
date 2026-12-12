@@ -578,7 +578,28 @@ export const ThreadGroup = Schema.Struct({
 });
 export type ThreadGroup = typeof ThreadGroup.Type;
 
+export const WorkerPolicy = Schema.Union([
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("coding"),
+    tools: Schema.Tuple([Schema.Literal("Read"), Schema.Literal("Edit"), Schema.Literal("Write")]),
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("lookup"),
+    tools: Schema.Tuple([Schema.Literal("Read")]),
+  }),
+]);
+export type WorkerPolicy = typeof WorkerPolicy.Type;
+
+const WorkerBinding = Schema.Struct({
+  namespace: TrimmedNonEmptyString,
+  policy: WorkerPolicy,
+  workspaceRoot: TrimmedNonEmptyString,
+});
+
 export const OrchestrationV2AppThread = Schema.Struct({
+  worker: Schema.optional(WorkerBinding),
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -3712,6 +3733,7 @@ export const OrchestrationV2Command = Schema.Union([
     toolOverrides: Schema.optional(ThreadToolOverrides),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
+    worker: Schema.optional(WorkerBinding),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */

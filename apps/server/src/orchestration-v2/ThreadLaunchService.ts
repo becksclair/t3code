@@ -21,6 +21,7 @@ import {
   ProjectId,
   type RunId,
   type RuntimeMode,
+  type WorkerPolicy,
   type ScheduledTaskId,
   type GitCommandError,
   type GitManagerServiceError,
@@ -115,6 +116,10 @@ export interface ThreadLaunchInput {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly toolOverrides?: ThreadToolOverrides;
+  readonly worker?: {
+    readonly policy: WorkerPolicy;
+    readonly namespace: string;
+  };
   /** The group a new thread starts in. */
   readonly group?: ThreadGroup;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
@@ -1535,6 +1540,23 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      if (input.worker) {
+        const root = project.workspaceRoot;
+        if (
+          (yield* managedFolders.isScratchProject(input.projectId)) ||
+          root === path.sep ||
+          (yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => undefined))) !== root ||
+          !(yield* fileSystem.stat(root).pipe(
+            Effect.map((stat) => stat.type === "Directory"),
+            Effect.orElseSucceed(() => false),
+          ))
+        ) {
+          return yield* mapError(
+            input,
+            "resolve-project",
+          )("Workers require a canonical project directory.");
+        }
+      }
       if (input.reuseExistingThread === true && input.threadId === undefined) {
         return yield* mapError(
           input,
@@ -1647,6 +1669,9 @@ const make = Effect.gen(function* () {
               interactionMode: input.interactionMode,
               branch: initialBranch,
               worktreePath: initialWorktreePath,
+              ...(input.worker === undefined
+                ? {}
+                : { worker: { ...input.worker, workspaceRoot: project.workspaceRoot } }),
               ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
               ...(input.group === undefined ? {} : { group: input.group }),
               ...(input.importedNativeThread === undefined

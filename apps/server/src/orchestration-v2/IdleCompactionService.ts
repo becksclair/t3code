@@ -69,6 +69,7 @@ export const make = Effect.gen(function* () {
           : thread.providerInstanceId === "claudeAgent";
         const mode = resolveIdleCompaction(current, thread.providerInstanceId);
         if (
+          thread.worker ||
           !claudeInstance ||
           mode === "off" ||
           !resolveProjectProviderInstanceEnabled(

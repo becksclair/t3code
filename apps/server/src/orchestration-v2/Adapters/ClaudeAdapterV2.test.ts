@@ -1590,6 +1590,7 @@ describe("ClaudeAdapterV2 MCP elicitation acceptance", () => {
 const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(function* (
   binaryPath: string,
   environment: ResolvedProviderInstanceEnvironment = [],
+  launchArgs = "",
 ) {
   const executablePaths: Array<string | undefined> = [];
   const taskToolEnvironment: Array<string | undefined> = [];
@@ -1599,7 +1600,7 @@ const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(functio
       displayName: undefined,
       environment,
       enabled: true,
-      config: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath },
+      config: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath, launchArgs },
     },
     {},
   ).pipe(
@@ -1662,10 +1663,46 @@ const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(functio
       attachments: [],
     }),
   );
-  return { executablePaths, taskToolEnvironment };
+  return { executablePaths, taskToolEnvironment, workerPolicies: adapter.workerPolicies };
 });
 
 describe("ClaudeAdapterV2 executable path", () => {
+  it.effect("advertises worker policies only for supported native installs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const versions = root + "/claude/versions/";
+      yield* fs.makeDirectory(versions, { recursive: true });
+      const native = versions + "2.1.321";
+      const old = versions + "2.1.280";
+      for (const path of [native, old, root + "/wrapper"])
+        yield* fs.writeFileString(path, "fixture", { mode: 0o755 });
+      const run = (target: string, command = "claude", args = "") =>
+        captureSdkExecutablePaths(command, [], args).pipe(
+          Effect.provideService(SpawnExecutableResolution, () => target),
+        );
+      yield* fs.symlink(native, root + "/claude-bin");
+      const supported = yield* run(root + "/claude-bin");
+      assert.deepEqual(supported.executablePaths, ["claude"]);
+      assert.lengthOf(supported.workerPolicies!, 2);
+      for (const result of [
+        yield* run(old),
+        yield* run(versions + "2.1.322"),
+        yield* run(root + "/wrapper"),
+        yield* run(native, native),
+        yield* run(native, "claude", "--verbose"),
+      ])
+        assert.isUndefined(result.workerPolicies);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ProviderInstallationGate.layer,
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    ),
+  );
   it.effect("follows a bare claude on Windows to the npm package executable", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3489,6 +3526,7 @@ describe("ClaudeAdapterV2 background compaction", () => {
 function makeFakeClaudeCli(answerSetServers = true) {
   const spawns: Array<SpawnOptions> = [];
   const controlRequests: Array<object> = [];
+  const prompts: Array<unknown> = [];
   const stdins: Array<NodeStream.PassThrough> = [];
   const spawn = (options: SpawnOptions): SpawnedProcess => {
     spawns.push(options);
@@ -3512,6 +3550,7 @@ function makeFakeClaudeCli(answerSetServers = true) {
       for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
         const frame = JSON.parse(pending.slice(0, end));
         pending = pending.slice(end + 1);
+        if (frame.type === "user") prompts.push(frame);
         if (frame.type !== "control_request") continue;
         controlRequests.push(frame.request);
         const setServers = frame.request.subtype === "mcp_set_servers";
@@ -3531,7 +3570,7 @@ function makeFakeClaudeCli(answerSetServers = true) {
     return child;
   };
   const closed = () => stdins.length > 0 && stdins.every((stdin) => stdin.writableEnded);
-  return { spawn, spawns, controlRequests, closed };
+  return { spawn, spawns, controlRequests, prompts, closed };
 }
 
 describe("ClaudeAdapterV2 MCP credential channel", () => {
@@ -3966,6 +4005,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarnessWithOptions = (options?: {
+    readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
     readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly setPermissionMode?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setPermissionMode"];
@@ -4191,13 +4231,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         threadId,
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
       });
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       yield* runtime.events.pipe(
@@ -4275,6 +4315,169 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  it.effect.each(["coding", "lookup"] as const)(
+    "guards %s worker calls on launch and resume",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const cwd = root + "/project";
+        yield* fs.makeDirectory(cwd);
+        const file = cwd + "/source.ts";
+        yield* fs.writeFileString(file, "before");
+        yield* fs.symlink(root, cwd + "/escape");
+        yield* fs.symlink(file, cwd + "/link");
+        const executable = root + "/claude/versions/2.1.321";
+        yield* fs.makeDirectory(root + "/claude/versions", { recursive: true });
+        yield* fs.writeFileString(executable, "fixture", { mode: 0o755 });
+        const installed = Effect.provideService(SpawnExecutableResolution, () => executable);
+        const policy = (yield* makeWakeHarness.pipe(installed)).adapter.workerPolicies?.find(
+          (p) => p.kind === kind,
+        );
+        assert.isDefined(policy);
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd,
+          workerPolicy: policy!,
+        });
+        const fresh = makeWakeHarnessWithOptions({ runtimePolicy }).pipe(installed);
+        const live = yield* fresh;
+        for (const ordinal of [1, 2, 3]) {
+          const harness = ordinal === 3 ? yield* fresh : live;
+          const input = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("worker-" + ordinal),
+            providerTurnOrdinal: ordinal,
+            text: "/example @outside",
+            attachments: [],
+            runtimePolicy,
+          });
+          yield* harness.runtime.startTurn({
+            ...input,
+            modelSelection: {
+              instanceId: input.modelSelection.instanceId,
+              model: input.modelSelection.model,
+            },
+            nativeThreadHasTurns: ordinal > 1,
+            appThread: {
+              ...input.appThread,
+              worker: { policy: policy!, workspaceRoot: cwd, namespace: "fixture" },
+            },
+          });
+          const options = harness.getOpenedOptions()!;
+          assert.equal(options.pathToClaudeCodeExecutable, executable);
+          if (ordinal === 1 && kind === "coding") {
+            const cli = makeFakeClaudeCli();
+            assert.isNotEmpty(harness.offeredMessages);
+            const error = yield* Effect.promise(async () => {
+              await using query = ClaudeSdk.query({
+                prompt: Stream.toAsyncIterable(Stream.fromIterable(harness.offeredMessages)),
+                options: { ...options, spawnClaudeCodeProcess: cli.spawn },
+              });
+              return await query.initializationResult().then(
+                () => "",
+                (error) => String(error),
+              );
+            });
+            assert.match(error, /onFailure|hook.*failure/i);
+            assert.isEmpty(cli.prompts);
+          }
+          assert.deepEqual(options.tools, kind === "coding" ? ["Read", "Edit", "Write"] : ["Read"]);
+          assert.equal(options.resume !== undefined, ordinal === 3);
+          assert.equal(options.permissionMode, "default");
+          assert.deepEqual(options.settingSources, []);
+          assert.deepEqual(options.skills, []);
+          assert.isTrue(options.strictMcpConfig);
+          assert.isTrue(options.verbatimPrompts);
+          assert.isUndefined(options.mcpServers);
+          assert.isUndefined(options.additionalDirectories);
+          assert.isUndefined(options.allowedTools);
+          const guard = options.hooks!.PreToolUse![0]!;
+          assert.equal(guard.onFailure, "block");
+          const check = (tool: string, target = file) =>
+            Effect.promise(() =>
+              guard.hooks[0]!(
+                {
+                  hook_event_name: "PreToolUse",
+                  tool_name: tool,
+                  tool_input: { file_path: target },
+                  session_id: "fixture",
+                  transcript_path: "",
+                  cwd,
+                  tool_use_id: "guard",
+                },
+                "guard",
+                { signal: new AbortController().signal },
+              ),
+            );
+          const decision = (permissionDecision: "ask" | "deny") => ({
+            hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision },
+          });
+          assert.deepEqual(yield* check("Read"), {});
+          for (const tool of ["Bash", "Agent", "Task", "Skill", "mcp__t3__delegate_task"]) {
+            assert.deepEqual(yield* check(tool), decision("deny"));
+          }
+          for (const target of [
+            cwd + "/../other",
+            cwd + "/escape/out",
+            cwd + "/link",
+            cwd + "-other/file",
+            cwd + "/.git/config",
+          ]) {
+            for (const tool of ["Read", "Write"])
+              assert.deepEqual(yield* check(tool, target), decision("deny"));
+          }
+          assert.deepEqual(yield* check("Edit"), decision(kind === "coding" ? "ask" : "deny"));
+          assert.deepEqual(
+            yield* check("Write", cwd + "/new.ts"),
+            decision(kind === "coding" ? "ask" : "deny"),
+          );
+          const answer = yield* Effect.promise(() =>
+            options.canUseTool!(
+              "Edit",
+              { file_path: file, old_string: "before", new_string: "after" },
+              {
+                signal: new AbortController().signal,
+                requestId: "edit",
+                toolUseID: "edit-" + ordinal,
+              },
+            ),
+          ).pipe(Effect.forkScoped);
+          if (kind === "coding") {
+            const event = yield* Queue.take(harness.runtimeRequestReceipts);
+            yield* harness.until(() =>
+              harness.events.some(
+                (e) => e.type === "turn_item.updated" && e.turnItem.type === "approval_request",
+              ),
+            );
+            const card = harness.events.findLast((e) => e.type === "turn_item.updated")?.turnItem;
+            assert.deepEqual(
+              card?.type === "approval_request"
+                ? card.options?.map((option) => option.decision)
+                : undefined,
+              ["decline", "accept"],
+            );
+            yield* harness.runtime.respondToRuntimeRequest({
+              requestId: event.runtimeRequest.id,
+              decision: "acceptForSession",
+            });
+          }
+          const result = yield* Fiber.join(answer);
+          assert.equal(result?.behavior, kind === "coding" ? "allow" : "deny");
+          assert.notProperty(result, "updatedPermissions");
+          if (ordinal === 1) {
+            yield* harness.offerAndWait(
+              makeResultFrame({ uuid: "worker-result", result: "Done." }),
+            );
+            yield* Queue.take(harness.terminalReceipts);
+          }
+        }
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
