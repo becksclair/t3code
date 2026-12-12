@@ -146,6 +146,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly workspaceRoot?: string;
   readonly databaseLayer?: NonNullable<
     Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
   >["databaseLayer"];
@@ -174,6 +175,10 @@ interface HarnessOptions {
 }
 
 function makeHarness(options: HarnessOptions = {}) {
+  const launchProject = {
+    ...project,
+    workspaceRoot: options.workspaceRoot ?? project.workspaceRoot,
+  };
   const layerDatabase = options.databaseLayer ?? SqlitePersistence.layerMemory;
   const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [adapter]);
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
@@ -234,7 +239,7 @@ function makeHarness(options: HarnessOptions = {}) {
       getById: (id) =>
         Effect.succeed(
           id === projectId
-            ? Option.some(project)
+            ? Option.some(launchProject)
             : id === otherProjectId
               ? Option.some(otherProject)
               : Option.none(),
@@ -322,7 +327,7 @@ function makeHarness(options: HarnessOptions = {}) {
           ? Option.some({
               projectId,
               title: project.title,
-              workspaceRoot: project.workspaceRoot,
+              workspaceRoot: launchProject.workspaceRoot,
               defaultModelSelection: project.defaultModelSelection,
               defaultThreadEnvMode: null,
               hasCustomTitle: false,
@@ -376,42 +381,48 @@ it.effect(
   () => {
     const coding = { version: 1, kind: "coding", tools: ["Read", "Edit", "Write"] } as const;
     const lookup = { version: 1, kind: "lookup", tools: ["Read"] } as const;
-    const harness = makeHarness({
-      adapters: [adapter, { ...claudeAdapter, workerPolicies: [coding, lookup] }],
-      providers: [adapter, claudeAdapter].map(({ instanceId, driver }) => ({
-        instanceId,
-        driver,
-        installed: true,
-        enabled: true,
-        status: "ready",
-        version: "fixture",
-        auth: { status: "authenticated" },
-        checkedAt: project.createdAt,
-        models: [
-          {
-            slug: claudeModelSelection.model,
-            name: "fixture",
-            isCustom: false,
-            capabilities: null,
-          },
-        ],
-        slashCommands: [],
-        skills: [],
-      })),
-    });
-    const layer = McpHttpServer.layerOrchestratorToolkit.pipe(
-      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-      Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-      Layer.provide(HandoffTestkit.layerUnused),
-      Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-      Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-      Layer.provide(Layer.mock(ScheduledTasks.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
-      Layer.provideMerge(harness.layer),
-      Layer.provide(NodeServices.layer),
-    );
+    const layer = Layer.unwrap(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const harness = makeHarness({
+          workspaceRoot,
+          adapters: [adapter, { ...claudeAdapter, workerPolicies: [coding, lookup] }],
+          providers: [adapter, claudeAdapter].map(({ instanceId, driver }) => ({
+            instanceId,
+            driver,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: "fixture",
+            auth: { status: "authenticated" },
+            checkedAt: project.createdAt,
+            models: [
+              {
+                slug: claudeModelSelection.model,
+                name: "fixture",
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          })),
+        });
+        return McpHttpServer.layerOrchestratorToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provide(HandoffTestkit.layerUnused),
+          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+          Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+          Layer.provide(Layer.mock(ScheduledTasks.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+          Layer.provideMerge(harness.layer),
+        );
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
     return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const threads = yield* ThreadManagement.ThreadManagementService;
@@ -520,20 +531,27 @@ it.effect(
           runtimeMode: "full-access",
         })
         .pipe(Effect.flip);
-      yield* threads
-        .dispatch({
-          type: "message.dispatch",
-          threadId,
-          commandId: CommandId.make("redirect"),
-          messageId: MessageId.make("next"),
-          dispatchMode: { type: "queue_after_active" },
-          modelSelection,
-          text: "redirect",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.flip);
+      for (const [id, text, selection] of [
+        ["options", "next", { ...claudeModelSelection, options: [] }],
+        ["compact", "/compact", claudeModelSelection],
+        ["redirect", "next", modelSelection],
+      ] as const) {
+        const result = yield* threads
+          .dispatch({
+            type: "message.dispatch",
+            threadId,
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            dispatchMode: { type: "queue_after_active" },
+            modelSelection: selection,
+            text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.result);
+        assert.isTrue(result._tag === "Failure", id);
+      }
       assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
       yield* threads.dispatch({
         type: "thread.archive",
@@ -543,6 +561,23 @@ it.effect(
       assert.isTrue((yield* launch({ clientRequestId: "read", workerPolicy: lookup })).isError);
     }).pipe(Effect.provide(layer));
   },
+);
+
+it.effect("refuses a worker project with an alias root", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const tmp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const alias = tmp + "/link";
+    yield* fs.symlink(tmp, alias);
+    const result = yield* ThreadLaunch.ThreadLaunchService.use((service) =>
+      service.launch({
+        ...launchInput({ thread: "alias", command: "alias" }),
+        runtimeMode: "approval-required",
+        worker: { namespace: "fixture", policy: { version: 1, kind: "lookup", tools: ["Read"] } },
+      }),
+    ).pipe(Effect.provide(makeHarness({ workspaceRoot: alias }).layer), Effect.result);
+    assert.isTrue(result._tag === "Failure");
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 function launchInput(input: {

@@ -1520,12 +1520,6 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
-      if (request.worker && (yield* managedFolders.isScratchProject(request.projectId))) {
-        return yield* mapError(
-          request,
-          "resolve-project",
-        )("Workers require a fixed workspace root.");
-      }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1546,6 +1540,23 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      if (input.worker) {
+        const root = project.workspaceRoot;
+        if (
+          (yield* managedFolders.isScratchProject(input.projectId)) ||
+          root === path.sep ||
+          (yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => undefined))) !== root ||
+          !(yield* fileSystem.stat(root).pipe(
+            Effect.map((stat) => stat.type === "Directory"),
+            Effect.orElseSucceed(() => false),
+          ))
+        ) {
+          return yield* mapError(
+            input,
+            "resolve-project",
+          )("Workers require a canonical project directory.");
+        }
+      }
       if (input.reuseExistingThread === true && input.threadId === undefined) {
         return yield* mapError(
           input,

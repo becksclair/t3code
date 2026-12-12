@@ -6689,11 +6689,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const invalidWorkerMessage = (
+    thread: OrchestrationV2AppThread,
+    selection: ModelSelection,
+    message: { readonly text: string; readonly attachments?: ReadonlyArray<unknown> },
+  ) =>
+    selection.options !== undefined ||
+    !modelSelectionsEqual(selection, thread.modelSelection) ||
+    isCompactionCommandMessage({ role: "user", ...message });
   const workerRefusal = (command: OrchestrationV2ServerCommand) =>
     new OrchestratorCommandRejectedError({
       commandId: command.commandId,
       commandType: command.type,
-      cause: "A worker cannot delegate or change its launch policy.",
+      cause: "This operation is outside the worker policy.",
     });
 
   const refuseAboveDispatchModeLimit = Effect.fn("orchestrationV2.dispatch.refuseAboveModeLimit")(
@@ -8419,7 +8427,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .get(projection.thread.providerInstanceId)
         .pipe(mapDispatchError(command));
       if (
-        !modelSelectionsEqual(modelSelection, projection.thread.modelSelection) ||
+        invalidWorkerMessage(projection.thread, modelSelection, command) ||
         !adapter.workerPolicies?.some(
           (policy) => policy.kind === projection.thread.worker?.policy.kind,
         )
@@ -13960,7 +13968,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
     if (
       projection.thread.worker &&
-      !modelSelectionsEqual(modelSelection, projection.thread.modelSelection)
+      invalidWorkerMessage(projection.thread, modelSelection, {
+        text: command.text,
+        attachments: command.attachments ?? queuedMessage.attachments,
+      })
     ) {
       return yield* workerRefusal(command);
     }

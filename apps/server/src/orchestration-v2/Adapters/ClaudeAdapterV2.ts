@@ -2890,6 +2890,7 @@ export function makeClaudeQueryOptions(input: {
   readonly toolSearchOverride?: "true";
   readonly worker?: {
     readonly policy: WorkerPolicy;
+    readonly executable: string;
     readonly check: HookCallback;
     readonly cwd: string;
     readonly canUseTool: CanUseTool;
@@ -2938,6 +2939,7 @@ export function makeClaudeQueryOptions(input: {
       ...threadIdentity,
       ...(input.resumeSessionAt === undefined ? {} : { resumeSessionAt: input.resumeSessionAt }),
       cwd: input.worker.cwd,
+      pathToClaudeCodeExecutable: input.worker.executable,
       model: compiledSelection.apiModelId,
       tools: [...input.worker.policy.tools],
       permissionMode: "default",
@@ -6823,6 +6825,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
+  const readProgram = yield* claudeProgramReader(
+    adapterOptions.settings.binaryPath,
+    adapterOptions.environment,
+  );
+  // T3 packages the SDK without its binaries. Pin a native install at the SDK's
+  // matching release or newer, independently of PATH in the project directory.
+  const nativePath =
+    adapterOptions.settings.binaryPath === "claude" &&
+    adapterOptions.settings.launchArgs === "" &&
+    path.sep === "/"
+      ? yield* readProgram
+      : undefined;
+  const nativeVersion = nativePath?.match(/\/claude\/versions\/(\d+\.\d+\.\d+)$/)?.[1];
+  const workerExecutable =
+    nativeVersion && compareSemverVersions(nativeVersion, "2.1.321") >= 0 ? nativePath : undefined;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
   ).pipe(
@@ -7051,11 +7068,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
-    ...(adapterOptions.settings.binaryPath === "claude" &&
-    adapterOptions.settings.launchArgs === "" &&
-    path.sep === "/"
-      ? { workerPolicies }
-      : {}),
+    ...(workerExecutable ? { workerPolicies } : {}),
     getCapabilities: Effect.fn("ClaudeAdapterV2.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilitiesV2);
     }),
@@ -7092,10 +7105,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           model: input.modelSelection.model,
           now,
         });
-        const readProgram = yield* claudeProgramReader(
-          adapterOptions.settings.binaryPath,
-          adapterOptions.environment,
-        );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
         const taskOutputTails = new Map<
@@ -14738,7 +14747,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             presentation: claudeApprovalPresentation({
               permissionMode: context.queryPolicy.permissionMode,
               prompt,
-              callbackOptions,
+              callbackOptions: worker
+                ? { ...callbackOptions, suppressAlwaysAllowRule: true }
+                : callbackOptions,
             }),
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse, never>();
@@ -15563,7 +15574,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           const queryOptions = makeClaudeQueryOptions({
             ...(worker
-              ? { worker: { policy: worker.policy, check, cwd: worker.workspaceRoot, canUseTool } }
+              ? {
+                  worker: {
+                    policy: worker.policy,
+                    executable: workerExecutable!,
+                    check,
+                    cwd: worker.workspaceRoot,
+                    canUseTool,
+                  },
+                }
               : {}),
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15887,7 +15906,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               worker?.policy.kind !== input.runtimePolicy.workerPolicy?.kind ||
               worker?.policy.kind !== turnInput.runtimePolicy.workerPolicy?.kind ||
               (worker &&
-                (turnInput.appThread.id !== input.threadId ||
+                (!workerExecutable ||
+                  turnInput.appThread.id !== input.threadId ||
                   turnInput.threadId !== input.threadId ||
                   turnInput.modelSelection.instanceId !== turnInput.appThread.providerInstanceId ||
                   turnInput.modelSelection.model !== turnInput.appThread.modelSelection.model ||
