@@ -34,6 +34,16 @@ const handlers = {
       return yield* service.capabilities(scope, input);
     }),
   ),
+  t3_worker_launch: McpToolAccess.startsThreads(
+    () => ({ runtimeMode: "approval-required", interactionMode: "default" }),
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.launchWorker(scope, input);
+      }),
+    { refused: "Workers must be launched on the local environment." },
+  ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

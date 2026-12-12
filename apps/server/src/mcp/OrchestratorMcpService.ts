@@ -17,8 +17,11 @@ import {
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
   OrchestratorMcpFailure,
+  type OrchestratorMcpWorkerLaunchInput,
+  type OrchestratorMcpWorkerLaunchResult,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
+  type WorkerPolicy,
   type OrchestratorMcpModelOption,
   type OrchestratorMcpCreateThreadsInput,
   type OrchestratorMcpCreateThreadsResult,
@@ -62,6 +65,7 @@ import {
   type ScheduledTask,
   type ScheduledTaskUpsertInput,
   scheduledTaskThreadMode,
+  type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
@@ -86,6 +90,8 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -214,6 +220,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
   ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>;
+  readonly launchWorker: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpWorkerLaunchInput,
+  ) => Effect.Effect<OrchestratorMcpWorkerLaunchResult, OrchestratorMcpFailure>;
   readonly delegateTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
@@ -1521,6 +1531,31 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const crypto = yield* Digest.Digest;
+  const workerHash = (first: string, second: string) => {
+    const bytes = new TextEncoder().encode(JSON.stringify([first, second]));
+    return crypto.digest(Digest.sha256, bytes).pipe(
+      Effect.map(Hex.encode),
+      Effect.mapError(() =>
+        failure("orchestration_error", "Unable to bind the worker to this client."),
+      ),
+    );
+  };
+  const isWorkerClient = (scope: McpInvocationScope) =>
+    scope.client !== undefined && scope.client.access !== "read-only" && !scope.client.linked;
+  const workerNamespace = (scope: McpInvocationScope) =>
+    workerHash(scope.environmentId, scope.requestNamespace);
+  const checkWorker = Effect.fnUntraced(function* (
+    scope: McpInvocationScope,
+    thread: OrchestrationV2ThreadProjection["thread"],
+  ) {
+    if (
+      thread.worker &&
+      (scope.client === undefined || thread.worker.namespace !== (yield* workerNamespace(scope)))
+    ) {
+      return yield* failure("capability_denied", "This worker belongs to a different MCP session.");
+    }
+  });
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -1675,6 +1710,7 @@ const make = Effect.gen(function* () {
       caller.parent !== undefined && threadId === caller.parent.thread.id
         ? caller.parent
         : yield* loadTargetThread(scope, threadId);
+    yield* checkWorker(scope, target.thread);
     return { ...caller, target } as const;
   });
 
@@ -1808,6 +1844,16 @@ const make = Effect.gen(function* () {
   });
 
   const loadProviders = providerRegistry.getProviders;
+  const workerPoliciesFor = (provider: ServerProvider) =>
+    provider.models.length === 0 ||
+    providerConstraints(provider, true).length > 0 ||
+    (provider.supportedRuntimeModes?.length &&
+      !provider.supportedRuntimeModes.includes("approval-required"))
+      ? Effect.succeed([])
+      : providerAdapters.get(provider.instanceId).pipe(
+          Effect.map((adapter) => adapter.workerPolicies ?? []),
+          Effect.orElseSucceed(() => []),
+        );
 
   /** The folder the composer's model picker scans for this thread. */
   const parentWorkspaceCwd = (parent: Pick<OrchestrationV2ThreadProjection, "thread">) =>
@@ -3069,6 +3115,93 @@ const make = Effect.gen(function* () {
       return { status, secretRef: secretRef.value };
     }),
 
+    launchWorker: Effect.fn("OrchestratorMcpService.launchWorker")(function* (scope, input) {
+      yield* requireCapability(scope);
+      if (!isWorkerClient(scope)) {
+        return yield* failure(
+          "capability_denied",
+          "Workers require a local MCP client with write access.",
+        );
+      }
+      const { projectId, modelSelection, workerPolicy } = input;
+      const provider = (yield* loadProviders).find(
+        (p) => p.instanceId === modelSelection.instanceId,
+      );
+      if (
+        provider === undefined ||
+        !(yield* workerPoliciesFor(provider)).some((p) => p.kind === workerPolicy.kind)
+      ) {
+        return yield* failure(
+          "provider_unavailable",
+          "This provider cannot enforce the requested worker policy.",
+        );
+      }
+      if (!provider.models.some((model) => model.slug === modelSelection.model)) {
+        return yield* failure("model_unavailable", "Workers require an advertised model.");
+      }
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+      );
+      if (!resolveProjectProviderInstanceEnabled(settings, projectId, provider.instanceId)) {
+        return yield* failure("provider_unavailable", "The provider is disabled for this project.");
+      }
+      const project = yield* requireProject(projectId);
+      const namespace = yield* workerNamespace(scope);
+      const commandId = CommandId.make(
+        "mcp:worker:" + (yield* workerHash(namespace, input.clientRequestId)),
+      );
+      const {
+        projection: { thread },
+        resumed,
+      } = yield* threadLaunch
+        .launch({
+          commandId,
+          threadId: ThreadId.make(commandId),
+          projectId,
+          title: input.title,
+          titleRenamed: true,
+          modelSelection,
+          worker: { policy: workerPolicy, namespace },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.mapError(() =>
+            failure("invalid_request", "The worker could not be launched in this project."),
+          ),
+        );
+      if (
+        thread.worker?.namespace !== namespace ||
+        thread.worker.policy.kind !== workerPolicy.kind ||
+        thread.worker.workspaceRoot !== project.workspaceRoot ||
+        thread.projectId !== projectId ||
+        thread.worktreePath !== null ||
+        thread.modelSelection.instanceId !== modelSelection.instanceId ||
+        thread.modelSelection.model !== modelSelection.model ||
+        thread.runtimeMode !== "approval-required" ||
+        thread.interactionMode !== "default" ||
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "The original worker is unavailable or has a different binding.",
+        );
+      }
+      return {
+        threadId: thread.id,
+        projectId: thread.projectId,
+        modelSelection: thread.modelSelection,
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+        workerPolicy: thread.worker.policy,
+        resumed,
+      } as const;
+    }),
+
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
       const { parent, limits } = yield* loadCaller(scope, []);
       const cwd = parent === undefined ? undefined : yield* parentWorkspaceCwd(parent);
@@ -3117,10 +3250,18 @@ const make = Effect.gen(function* () {
         unscanned.length > 0 ? yield* loadProviders : machineProviders,
         cwd,
       );
+      const policies = new Map<ProviderInstanceId, ReadonlyArray<WorkerPolicy>>();
+      if (isWorkerClient(scope) && limits.interactionMode === "default") {
+        for (const provider of providers) {
+          const supported = yield* workerPoliciesFor(provider);
+          if (supported.length > 0) policies.set(provider.instanceId, supported);
+        }
+      }
       const inherited = parent?.thread.modelSelection;
       const searchTerms =
         input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
+        ...(policies.size === 0 ? {} : { workerNamespace: yield* workerNamespace(scope) }),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
@@ -3158,6 +3299,9 @@ const make = Effect.gen(function* () {
           return {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
+            ...(policies.has(provider.instanceId)
+              ? { workerPolicies: policies.get(provider.instanceId) }
+              : {}),
             displayName: provider.displayName ?? null,
             models: listed.map((model) => {
               const options = model.capabilities?.optionDescriptors ?? [];
@@ -3956,6 +4100,7 @@ const make = Effect.gen(function* () {
         input.threadId,
         requestedRunLimit,
       );
+      yield* checkWorker(scope, target.thread);
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
@@ -4355,6 +4500,7 @@ export const layer: Layer.Layer<
   OrchestratorMcpService,
   never,
   | SecureRandom.SecureRandom
+  | Digest.Digest
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver

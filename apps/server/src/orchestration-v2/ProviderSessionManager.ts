@@ -363,6 +363,7 @@ export class ProviderSessionManagerV2 extends Context.Service<
 >()("t3/orchestration-v2/ProviderSessionManager/ProviderSessionManagerV2") {}
 
 interface LiveSessionEntry {
+  readonly workerPolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workerPolicy"];
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
@@ -3532,8 +3533,20 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              const worker = input.runtimePolicy.workerPolicy;
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
+                if (
+                  existing.workerPolicy?.kind !== worker?.kind ||
+                  (worker &&
+                    (!existing.attachedThreadIds.has(input.threadId) ||
+                      existing.runtime.instanceId !== target.instanceId))
+                ) {
+                  return yield* new ProviderSessionOpenError({
+                    ...target,
+                    cause: "The session does not match the worker binding.",
+                  });
+                }
                 const attached = existing.attachedThreadIds.has(input.threadId);
                 if (!attached && !existing.supportsMultipleProviderThreads) {
                   return yield* new ProviderSessionOpenError({
@@ -3554,10 +3567,18 @@ export const layerWithOptions = (
 
               const adapter = yield* lookupAdapter(target);
               yield* checkDriver(target, adapter.driver);
-              const prepared = yield* prepareMcpSession(
-                input.threadId,
-                input.modelSelection.instanceId,
-              );
+              if (
+                worker &&
+                !adapter.workerPolicies?.some((policy) => policy.kind === worker.kind)
+              ) {
+                return yield* new ProviderSessionOpenError({
+                  ...target,
+                  cause: "The provider cannot enforce this worker policy.",
+                });
+              }
+              const prepared = worker
+                ? { mcpCredentialId: undefined, issued: false }
+                : yield* prepareMcpSession(input.threadId, input.modelSelection.instanceId);
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;
               const dropReservation = Effect.sync(() => {
@@ -3636,6 +3657,7 @@ export const layerWithOptions = (
               >(new Map());
               const exposedRuntime = decorateRuntime(runtime, eventSubscribers);
               const entry: LiveSessionEntry = {
+                workerPolicy: worker,
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:

@@ -177,6 +177,35 @@ export const layerFromProjectStore: Layer.Layer<
               }),
             ),
           ));
+        const { worker } = input.thread;
+        if (worker) {
+          if (
+            worker.workspaceRoot !== cwd ||
+            input.thread.worktreePath !== null ||
+            input.thread.runtimeMode !== "approval-required" ||
+            input.thread.interactionMode !== "default" ||
+            input.modelSelection.instanceId !== input.thread.providerInstanceId ||
+            input.modelSelection.model !== input.thread.modelSelection.model ||
+            input.modelSelection.options !== undefined ||
+            !instance?.enabled ||
+            !instance.orchestrationAdapter.workerPolicies?.some(
+              (policy) => policy.kind === worker.policy.kind,
+            )
+          ) {
+            return yield* new RuntimePolicyResolveError({
+              projectId: input.thread.projectId,
+              providerInstanceId: input.modelSelection.instanceId,
+              cause: "The worker's workspace or provider no longer matches its launch policy.",
+            });
+          }
+          return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            workerPolicy: worker.policy,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd,
+            ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+          });
+        }
         // The turn can still run in its own cwd, as a single-folder thread does.
         const workspace = yield* workspaceFolders
           .forThread({

@@ -24,6 +24,7 @@ import {
   DeviceToolError,
   managedCapabilityDenial,
   OrchestratorMcpFailure,
+  OrchestratorMcpWorkerLaunchInput,
   PreviewAutomationError,
   ProviderInteractionMode,
   type RunId,
@@ -665,8 +666,12 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
 const MAX_NAMED_ARGUMENTS = 5;
 const MAX_ARGUMENT_NAME_CHARS = 64;
 
+const strictWorkerLaunch = Schema.decodeUnknownOption(OrchestratorMcpWorkerLaunchInput, {
+  onExcessProperty: "error",
+});
+
 /**
- * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
+ * Rejects top-level arguments the advertised schema does not list, naming them. Except for worker policies, nested objects stay lenient:
  * the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
@@ -676,7 +681,11 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = Object.keys(input).filter((key) => !accepted.has(key));
-      if (unknown.length === 0) return undefined;
+      if (unknown.length === 0) {
+        return tool.name === "t3_worker_launch" && Option.isNone(strictWorkerLaunch(input))
+          ? "Invalid worker launch. Use the advertised policy and model without overrides."
+          : undefined;
+      }
       const named = unknown
         .slice(0, MAX_NAMED_ARGUMENTS)
         .map((key) => JSON.stringify(cutText(key, MAX_ARGUMENT_NAME_CHARS)));
@@ -1084,6 +1093,7 @@ const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "create_threads",
   "t3_thread_launch",
+  "t3_worker_launch",
   "t3_thread_send",
   "t3_thread_send_attachments",
   "schedule_task",

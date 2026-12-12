@@ -21,6 +21,7 @@ import {
   ProjectId,
   type RunId,
   type RuntimeMode,
+  type WorkerPolicy,
   type ScheduledTaskId,
   type GitCommandError,
   type GitManagerServiceError,
@@ -115,6 +116,10 @@ export interface ThreadLaunchInput {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   readonly toolOverrides?: ThreadToolOverrides;
+  readonly worker?: {
+    readonly policy: WorkerPolicy;
+    readonly namespace: string;
+  };
   /** The group a new thread starts in. */
   readonly group?: ThreadGroup;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
@@ -1515,6 +1520,12 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      if (request.worker && (yield* managedFolders.isScratchProject(request.projectId))) {
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )("Workers require a fixed workspace root.");
+      }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1647,6 +1658,9 @@ const make = Effect.gen(function* () {
               interactionMode: input.interactionMode,
               branch: initialBranch,
               worktreePath: initialWorktreePath,
+              ...(input.worker === undefined
+                ? {}
+                : { worker: { ...input.worker, workspaceRoot: project.workspaceRoot } }),
               ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
               ...(input.group === undefined ? {} : { group: input.group }),
               ...(input.importedNativeThread === undefined

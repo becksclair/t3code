@@ -73,14 +73,20 @@ const supportedRuntimeModesByInstance = new Map<ProviderInstanceId, ReadonlyArra
   [grokInstanceId, ["approval-required", "auto", "full-access"]],
   [antigravityInstanceId, ["approval-required", "auto-accept-edits", "full-access"]],
 ]);
+const workerPolicy = { version: 1, kind: "lookup", tools: ["Read"] } as const;
+const workerInstance = ProviderInstanceId.make("worker");
 const providerInstanceFor = (instanceId: ProviderInstanceId) =>
   ({
+    enabled: true,
+    orchestrationAdapter: {
+      workerPolicies: instanceId === workerInstance ? [workerPolicy] : [],
+    },
     snapshot: {
       getSnapshot: Effect.succeed({
         supportedRuntimeModes: supportedRuntimeModesByInstance.get(instanceId),
       } as ServerProvider),
     },
-  }) as ProviderInstance;
+  }) as unknown as ProviderInstance;
 
 const noWorkspace = { folders: [], extraRoots: [] };
 const trackedWorkspace = {
@@ -167,6 +173,38 @@ const layerTaskFolderPolicy = layerWithPolicy(
 ).pipe(Layer.provideMerge(layerTaskFolderStore));
 
 it.layer(layerTest)("RuntimePolicyV2", (it) => {
+  it.effect("revalidates persisted workers without granting tracked folders", () =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const selection = { instanceId: workerInstance, model: "fixture" };
+      const thread = {
+        ...makeThread({
+          now: yield* DateTime.now,
+          worktreePath: null,
+          runtimeMode: "approval-required",
+        }),
+        providerInstanceId: workerInstance,
+        modelSelection: selection,
+        worker: { policy: workerPolicy, workspaceRoot: "/project-root", namespace: "fixture" },
+      };
+      assert.deepEqual(yield* policy.resolve({ thread, modelSelection: selection }), {
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: "/project-root",
+        workerPolicy,
+      });
+      for (const changed of [
+        { ...thread, worktreePath: "/other" },
+        { ...thread, worker: { ...thread.worker, workspaceRoot: "/previous" } },
+        { ...thread, providerInstanceId, modelSelection },
+      ]) {
+        yield* policy
+          .resolve({ thread: changed, modelSelection: changed.modelSelection })
+          .pipe(Effect.flip);
+      }
+    }),
+  );
+
   it.effect("runs a mode the provider does not offer in Supervised", () =>
     Effect.gen(function* () {
       const policy = yield* RuntimePolicy.RuntimePolicyV2;

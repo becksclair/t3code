@@ -38,6 +38,7 @@ import { hasOnlyPairedSurrogates } from "./threadMetadataMcp.ts";
 import { LastThreadTitleRegeneration, ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   ThreadGroup,
+  WorkerPolicy,
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
@@ -734,7 +735,32 @@ export const OrchestratorMcpModelOption = Schema.Struct({
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 
+const workerTarget = {
+  projectId: ProjectId,
+  modelSelection: Schema.Struct({
+    instanceId: ProviderInstanceId,
+    model: TrimmedNonEmptyString,
+  }),
+  workerPolicy: WorkerPolicy,
+};
+export const OrchestratorMcpWorkerLaunchInput = Schema.Struct({
+  ...workerTarget,
+  clientRequestId: OrchestratorMcpClientRequestId,
+  title: TrimmedNonEmptyString,
+});
+export type OrchestratorMcpWorkerLaunchInput = typeof OrchestratorMcpWorkerLaunchInput.Type;
+
+export const OrchestratorMcpWorkerLaunchResult = Schema.Struct({
+  ...workerTarget,
+  threadId: ThreadId,
+  runtimeMode: Schema.Literal("approval-required"),
+  interactionMode: Schema.Literal("default"),
+  resumed: Schema.Boolean,
+});
+export type OrchestratorMcpWorkerLaunchResult = typeof OrchestratorMcpWorkerLaunchResult.Type;
+
 export const OrchestratorMcpProviderCapability = Schema.Struct({
+  workerPolicies: Schema.optional(Schema.Array(WorkerPolicy)),
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
@@ -884,6 +910,7 @@ export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  workerNamespace: Schema.optional(TrimmedNonEmptyString),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),
