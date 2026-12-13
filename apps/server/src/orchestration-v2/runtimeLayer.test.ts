@@ -3016,6 +3016,59 @@ const writeHtmlRenderRun = Effect.fn("test.writeHtmlRenderRun")(function* (input
 });
 
 it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+  it.effect(
+    "keeps a worker in its original project even when another project has the same root",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projectId = ProjectId.make("original");
+        const target = ProjectId.make("replacement");
+        const workspaceRoot = "/workspace/shared";
+        for (const id of [projectId, target]) {
+          yield* seedProject({
+            projectId: id,
+            title: id,
+            workspaceRoot,
+            defaultModelSelection: null,
+            createdAt: "2026-09-07T00:00:00.000Z",
+          });
+        }
+        const threadId = ThreadId.make("bound-worker");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("bound-worker-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId,
+          title: "Worker",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          worker: {
+            namespace: "fixture",
+            workspaceRoot,
+            policy: { version: 1, kind: "lookup", tools: ["Read"] },
+          },
+        });
+        const error = yield* orchestrator
+          .dispatch({
+            type: "thread.project.adopt-folder",
+            commandId: CommandId.make("bound-worker-adopt"),
+            threadId,
+            projectId: target,
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(error, Orchestrator.OrchestratorCommandRejectedError);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.projectId,
+          projectId,
+        );
+      }),
+  );
+
   it.effect("deleting a thread deletes nested and archived subagent threads", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

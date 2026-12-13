@@ -4005,6 +4005,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarnessWithOptions = (options?: {
+    readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
     readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
@@ -4227,18 +4228,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
       });
       const threadId = ThreadId.make("thread-claude-wake");
-      const runtime = yield* adapter.openSession({
+      const sessionInput = {
         threadId,
-        providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
-        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        modelSelection: options?.modelSelection ?? CLAUDE_TEST_MODEL_SELECTION,
         runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
+      };
+      const runtime = yield* adapter.openSession({
+        ...sessionInput,
+        providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
-      const providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
-      });
+      const providerThread = yield* runtime.ensureThread(sessionInput);
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       yield* runtime.events.pipe(
         Stream.runForEach((event) =>
@@ -4342,7 +4342,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           cwd,
           workerPolicy: policy!,
         });
-        const fresh = makeWakeHarnessWithOptions({ runtimePolicy }).pipe(installed);
+        const { instanceId, model } = CLAUDE_TEST_MODEL_SELECTION;
+        const modelSelection = { instanceId, model };
+        const fresh = makeWakeHarnessWithOptions({ runtimePolicy, modelSelection }).pipe(installed);
         const live = yield* fresh;
         for (const ordinal of [1, 2, 3]) {
           const harness = ordinal === 3 ? yield* fresh : live;
@@ -4356,18 +4358,30 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             attachments: [],
             runtimePolicy,
           });
-          yield* harness.runtime.startTurn({
+          const turn: ProviderAdapter.ProviderAdapterV2TurnInput = {
             ...input,
-            modelSelection: {
-              instanceId: input.modelSelection.instanceId,
-              model: input.modelSelection.model,
-            },
+            modelSelection,
             nativeThreadHasTurns: ordinal > 1,
             appThread: {
               ...input.appThread,
+              modelSelection,
+              runtimeMode: runtimePolicy.runtimeMode,
               worker: { policy: policy!, workspaceRoot: cwd, namespace: "fixture" },
             },
-          });
+          };
+          if (ordinal === 2) {
+            const changed = { instanceId, model: "different" };
+            const error = yield* harness.runtime
+              .startTurn({
+                ...turn,
+                modelSelection: changed,
+                appThread: { ...turn.appThread, modelSelection: changed },
+              })
+              .pipe(Effect.flip);
+            assert.instanceOf(error, ProviderAdapter.ProviderAdapterTurnStartError);
+            assert.instanceOf(error.cause, ProviderAdapter.ProviderAdapterProtocolError);
+          }
+          yield* harness.runtime.startTurn(turn);
           const options = harness.getOpenedOptions()!;
           assert.equal(options.pathToClaudeCodeExecutable, executable);
           if (ordinal === 1 && kind === "coding") {

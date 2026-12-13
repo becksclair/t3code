@@ -15903,14 +15903,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             const worker = turnInput.appThread.worker;
             if (
-              worker?.policy.kind !== input.runtimePolicy.workerPolicy?.kind ||
-              worker?.policy.kind !== turnInput.runtimePolicy.workerPolicy?.kind ||
+              !Equal.equals(worker?.policy, input.runtimePolicy.workerPolicy) ||
+              !Equal.equals(worker?.policy, turnInput.runtimePolicy.workerPolicy) ||
               (worker &&
                 (!workerExecutable ||
                   turnInput.appThread.id !== input.threadId ||
                   turnInput.threadId !== input.threadId ||
                   turnInput.modelSelection.instanceId !== turnInput.appThread.providerInstanceId ||
-                  turnInput.modelSelection.model !== turnInput.appThread.modelSelection.model ||
+                  !Equal.equals(turnInput.modelSelection, input.modelSelection) ||
+                  !Equal.equals(turnInput.modelSelection, turnInput.appThread.modelSelection) ||
+                  !Equal.equals(turnInput.runtimePolicy, input.runtimePolicy) ||
+                  turnInput.appThread.runtimeMode !== "approval-required" ||
+                  turnInput.appThread.interactionMode !== "default" ||
                   turnInput.modelSelection.options !== undefined ||
                   turnInput.runtimePolicy.cwd !== worker.workspaceRoot ||
                   turnInput.runtimePolicy.runtimeMode !== "approval-required" ||

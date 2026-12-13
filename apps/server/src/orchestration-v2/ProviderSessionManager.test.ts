@@ -603,6 +603,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
 });
 
 function layerTest(input: {
+  readonly workerPolicies?: ProviderAdapter.ProviderAdapterV2["Service"]["workerPolicies"];
   readonly state: Ref.Ref<TestProviderRuntimeState>;
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
@@ -715,11 +716,11 @@ function layerTest(input: {
         : { eventStreamsEnded: input.eventStreamsEnded }),
     }).pipe(
       Effect.map((adapter) =>
-        ProviderAdapterRegistry.layerSingle(
-          input.retired === undefined
-            ? adapter
-            : { ...adapter, retired: Deferred.await(input.retired) },
-        ),
+        ProviderAdapterRegistry.layerSingle({
+          ...adapter,
+          ...(input.workerPolicies && { workerPolicies: input.workerPolicies }),
+          ...(input.retired && { retired: Deferred.await(input.retired) }),
+        }),
       ),
     ),
   );
@@ -1142,6 +1143,53 @@ it.effect("ProviderSessionManagerV2 releases sessions when their provider instan
     yield* effect.pipe(
       Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, eventStreamsEnded, retired })),
     );
+  }),
+);
+
+it.effect("reuses a live worker only with its original model and runtime policy", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const workerPolicy = { version: 1, kind: "lookup", tools: ["Read"] } as const;
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadId = ThreadId.make("worker");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+        ],
+      });
+      const policy = { ...runtimePolicy, workerPolicy, runtimeMode: "approval-required" } as const;
+      const input = { threadId, providerSessionId, modelSelection, runtimePolicy: policy };
+      const live = yield* manager.open(input);
+
+      for (const change of [
+        { modelSelection: { ...modelSelection, model: "different" } },
+        { modelSelection: { ...modelSelection, options: [] } },
+        { runtimePolicy: { ...policy, cwd: ".." } },
+        { runtimePolicy: { ...policy, interactionMode: "plan" } },
+        { runtimePolicy: { ...policy, runtimeMode: "full-access" } },
+        { runtimePolicy: { ...policy, approvalPolicy: "never" } },
+        {
+          runtimePolicy: {
+            ...policy,
+            workerPolicy: { version: 1, kind: "coding", tools: ["Read", "Edit", "Write"] },
+          },
+        },
+        { runtimePolicy },
+        { threadId: ThreadId.make("other") },
+      ] as const) {
+        const error = yield* manager.open({ ...input, ...change }).pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderSessionOpenError");
+      }
+      assert.strictEqual(yield* manager.open(structuredClone(input)), live);
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+    }).pipe(Effect.provide(layerTest({ state, workerPolicies: [workerPolicy] })));
   }),
 );
 

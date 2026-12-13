@@ -31,6 +31,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
@@ -363,7 +364,9 @@ export class ProviderSessionManagerV2 extends Context.Service<
 >()("t3/orchestration-v2/ProviderSessionManager/ProviderSessionManagerV2") {}
 
 interface LiveSessionEntry {
-  readonly workerPolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workerPolicy"];
+  readonly workerBinding:
+    | Pick<ProviderAdapter.ProviderAdapterV2OpenSessionInput, "modelSelection" | "runtimePolicy">
+    | undefined;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
@@ -3534,10 +3537,13 @@ export const layerWithOptions = (
                 expectedDriver: input.expectedDriver,
               };
               const worker = input.runtimePolicy.workerPolicy;
+              const workerBinding = worker
+                ? { modelSelection: input.modelSelection, runtimePolicy: input.runtimePolicy }
+                : undefined;
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
                 if (
-                  existing.workerPolicy?.kind !== worker?.kind ||
+                  !Equal.equals(existing.workerBinding, workerBinding) ||
                   (worker &&
                     (!existing.attachedThreadIds.has(input.threadId) ||
                       existing.runtime.instanceId !== target.instanceId))
@@ -3569,7 +3575,7 @@ export const layerWithOptions = (
               yield* checkDriver(target, adapter.driver);
               if (
                 worker &&
-                !adapter.workerPolicies?.some((policy) => policy.kind === worker.kind)
+                !adapter.workerPolicies?.some((policy) => Equal.equals(policy, worker))
               ) {
                 return yield* new ProviderSessionOpenError({
                   ...target,
@@ -3657,7 +3663,7 @@ export const layerWithOptions = (
               >(new Map());
               const exposedRuntime = decorateRuntime(runtime, eventSubscribers);
               const entry: LiveSessionEntry = {
-                workerPolicy: worker,
+                workerBinding,
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:
