@@ -4325,7 +4325,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const cwd = root + "/project";
         yield* fs.makeDirectory(cwd);
         const file = cwd + "/source.ts";
-        yield* fs.writeFileString(file, "before");
+        yield* fs.writeFileString(file, "  before\n");
         yield* fs.symlink(root, cwd + "/escape");
         yield* fs.symlink(file, cwd + "/link");
         const executable = root + "/claude/versions/2.1.321";
@@ -4450,16 +4450,51 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* check("Write", cwd + "/new.ts"),
             decision(kind === "coding" ? "ask" : "deny"),
           );
+          const toolUseID = "edit-" + ordinal;
+          const edit = {
+            file_path: file,
+            old_string: "  before\n",
+            new_string: ordinal === 1 ? "  after\n" : ordinal === 2 ? "" : null,
+          };
+          const latestEdit = () => {
+            const event = harness.events.findLast(
+              (e) =>
+                e.type === "turn_item.updated" &&
+                e.turnItem.type === "file_change" &&
+                e.turnItem.nativeItemRef?.nativeId === toolUseID,
+            );
+            return event?.type === "turn_item.updated" ? event.turnItem : undefined;
+          };
+          const assertNoProposal = () => {
+            assert.notProperty(latestEdit(), "oldStr");
+            assert.notProperty(latestEdit(), "newStr");
+          };
+          if (ordinal === 1) {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "assistant",
+                message: {
+                  type: "message",
+                  model: "claude-sonnet-4-6",
+                  id: "msg_edit",
+                  role: "assistant",
+                  content: [{ type: "tool_use", id: toolUseID, name: "Edit", input: edit }],
+                },
+                parent_tool_use_id: null,
+                uuid: "worker-edit",
+                user_message_uuids: [harness.promptUuid(0)],
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+            yield* harness.until(() => latestEdit() !== undefined);
+            assertNoProposal();
+          }
           const answer = yield* Effect.promise(() =>
-            options.canUseTool!(
-              "Edit",
-              { file_path: file, old_string: "before", new_string: "after" },
-              {
-                signal: new AbortController().signal,
-                requestId: "edit",
-                toolUseID: "edit-" + ordinal,
-              },
-            ),
+            options.canUseTool!("Edit", edit, {
+              signal: new AbortController().signal,
+              requestId: "edit",
+              toolUseID,
+            }),
           ).pipe(Effect.forkScoped);
           if (kind === "coding") {
             const event = yield* Queue.take(harness.runtimeRequestReceipts);
@@ -4469,6 +4504,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               ),
             );
             const card = harness.events.findLast((e) => e.type === "turn_item.updated")?.turnItem;
+            if (edit.new_string !== null) {
+              assert.include(latestEdit(), {
+                status: "running",
+                fileName: file,
+                oldStr: edit.old_string,
+                newStr: edit.new_string,
+              });
+            } else {
+              assertNoProposal();
+            }
             assert.deepEqual(
               card?.type === "approval_request"
                 ? card.options?.map((option) => option.decision)
@@ -4484,6 +4529,23 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.equal(result?.behavior, kind === "coding" ? "allow" : "deny");
           assert.notProperty(result, "updatedPermissions");
           if (ordinal === 1) {
+            if (kind === "coding") {
+              yield* harness.offerAndWait(
+                claudeSdkFrame({
+                  type: "user",
+                  message: {
+                    role: "user",
+                    content: [{ type: "tool_result", tool_use_id: toolUseID, content: "updated" }],
+                  },
+                  parent_tool_use_id: null,
+                  uuid: "worker-edit-result",
+                  session_id: WAKE_NATIVE_SESSION,
+                }),
+              );
+              yield* harness.until(() => latestEdit()?.status === "completed");
+              assert.include(latestEdit(), { diffStr: "updated" });
+            }
+            assertNoProposal();
             yield* harness.offerAndWait(
               makeResultFrame({ uuid: "worker-result", result: "Done." }),
             );
