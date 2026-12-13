@@ -4713,6 +4713,7 @@ type ClaudeNativeToolInput =
   | {
       readonly type: "record";
       readonly value: ClaudeNativeToolInputRecord;
+      readonly workerEdit?: { readonly oldStr: string; readonly newStr: string };
     }
   | {
       readonly type: "non_record";
@@ -4728,10 +4729,6 @@ function claudeNativeToolInputFromUnknown(input: unknown): ClaudeNativeToolInput
   return isClaudeNativeToolInputRecord(input)
     ? { type: "record", value: input }
     : { type: "non_record", value: input };
-}
-
-function claudeNativeToolInputFromRecord(input: Record<string, unknown>): ClaudeNativeToolInput {
-  return { type: "record", value: input };
 }
 
 function claudeNativeToolInputValue(input: ClaudeNativeToolInput): unknown {
@@ -8888,6 +8885,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ...itemBase,
                     type: "file_change",
                     fileName: fileNameFromClaudeTool(input.toolName, input.toolInput),
+                    ...(input.status === "running" && input.toolInput.type === "record"
+                      ? input.toolInput.workerEdit
+                      : undefined),
                     ...(outputText.length === 0 ? {} : { diffStr: outputText }),
                   }
                 : itemType === "web_search"
@@ -10282,11 +10282,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         }) {
           const existing = findToolCall(input.context, input.nativeItemId);
           if (existing !== undefined) {
-            // Permission callbacks can start calls before assistant frames provide their display name and icon.
-            if (input.presentation === undefined || existing.presentation !== undefined) {
-              return existing;
-            }
-            const presented = { ...existing, presentation: input.presentation };
+            // Either frame can arrive first. Only the permission callback has checked the worker path.
+            const presented =
+              input.toolInput.type === "record" && input.toolInput.workerEdit
+                ? { ...existing, input: input.toolInput }
+                : input.presentation !== undefined && existing.presentation === undefined
+                  ? { ...existing, presentation: input.presentation }
+                  : existing;
+            if (presented === existing) return existing;
             toolCallsFor(input.context, presented).set(input.nativeItemId, presented);
             const updatedAt = yield* DateTime.now;
             yield* emitToolCallArtifacts(
@@ -10305,7 +10308,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 status: "running",
                 startedAt: presented.startedAt,
                 updatedAt,
-                presentation: input.presentation,
+                presentation: presented.presentation,
               }),
             );
             return presented;
@@ -14557,7 +14560,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
           const nativeRequestId = callbackOptions.toolUseID;
-          const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
+          const nativeToolInput: ClaudeNativeToolInput = {
+            type: "record",
+            value: toolInput,
+            ...(worker?.policy.kind === "coding" &&
+            toolName === "Edit" &&
+            typeof toolInput.old_string === "string" &&
+            typeof toolInput.new_string === "string"
+              ? { workerEdit: { oldStr: toolInput.old_string, newStr: toolInput.new_string } }
+              : {}),
+          };
           const heldForEcho = context.heldRootFrames.length > 0;
           const startToolCall = toolName !== "Agent" && options?.startToolCall !== false;
           if (toolName === "Agent") {
