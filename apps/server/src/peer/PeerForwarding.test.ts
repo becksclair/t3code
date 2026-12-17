@@ -629,7 +629,13 @@ it.effect("an agent here works on a linked environment's threads within its own 
       expect(listed.structuredContent).toMatchObject({
         environmentId: laptop.environmentId,
         links: [
-          { environmentId: box.environmentId, label: "Box", status: "reachable", access: "auto" },
+          {
+            environmentId: box.environmentId,
+            label: "Box",
+            status: "reachable",
+            access: "auto",
+            platform: box.platform,
+          },
         ],
       });
 
@@ -1018,6 +1024,24 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
         expect(failureOf(relayed), name).toMatchObject({ code: "capability_denied" });
       }
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("t3_environment_links omits platform when a linked environment is unreachable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b } = yield* setupLinked("auto");
+      yield* Ref.set(b.descriptor, descriptorOf("environment-other", "Other"));
+
+      const listed = yield* a.call("thread:laptop-full", "t3_environment_links", {});
+      expect(listed.isError).toBe(false);
+      const links = (
+        listed.structuredContent as { links: ReadonlyArray<{ status: string; platform?: unknown }> }
+      ).links;
+      expect(links).toHaveLength(1);
+      expect(links[0]?.status).toBe("unreachable");
+      expect(links[0]?.platform).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

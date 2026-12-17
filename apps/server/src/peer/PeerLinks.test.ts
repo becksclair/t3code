@@ -148,8 +148,12 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
         "T3 Code · Laptop",
       ]);
       expect(
-        (yield* a.links.list).map(({ environmentId, status }) => [environmentId, status]),
-      ).toEqual([[box.environmentId, "reachable"]]);
+        (yield* a.links.list).map(({ environmentId, status, platform }) => [
+          environmentId,
+          status,
+          platform,
+        ]),
+      ).toEqual([[box.environmentId, "reachable", box.platform]]);
 
       // The caller's limits narrow the link's access; they never widen it.
       expect(
@@ -282,7 +286,9 @@ it.effect("never sends a link's token to an address that stops answering as that
       const failed = yield* probe(a).pipe(Effect.flip);
       expect(failed.message).toContain("Box did not answer");
       expect(yield* Ref.get(b.bearers)).toEqual([]);
-      expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
+      expect((yield* a.links.list).map(({ status, platform }) => ({ status, platform }))).toEqual([
+        { status: "unreachable", platform: undefined },
+      ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

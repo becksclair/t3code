@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
+import { ExecutionEnvironmentPlatform } from "./environment.ts";
 import {
   ContextTransferId,
   EnvironmentId,
@@ -890,6 +891,8 @@ export const OrchestratorMcpEnvironmentLink = Schema.Struct({
   access: AuthMcpClientAccess,
   expiresAt: IsoDateTime,
   lastError: Schema.NullOr(Schema.String),
+  /** Platform reported by the linked environment when reachable. */
+  platform: Schema.optional(ExecutionEnvironmentPlatform),
 });
 export type OrchestratorMcpEnvironmentLink = typeof OrchestratorMcpEnvironmentLink.Type;
 
